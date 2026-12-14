@@ -577,22 +577,79 @@ let
       length values == 1 && elem (head values) unset.${key};
   in any (key: unitConfig ? ${key} && !isUnset key) (attrNames unset);
 
+  # Check a socket's `Slice` (`null` means systemd's default `system.slice`),
+  # its dash-prefix drop-ins (like `nb-.slice` for `nb-dash.slice`), and every
+  # parent slice up to `-.slice` for `BindNetworkInterface` in
+  # `config.systemd.slices` (matched by both the unit `name` NixOS writes and
+  # any `aliases`). Accepts only an unset `Slice` (`null` or `[]`) or one plain,
+  # well-formed slice name, also as a one-element list, and reads
+  # `BindNetworkInterface` the same way
+  # `ownNetwork` does: only a missing setting or one plain `""` counts as unset.
+  # Returns `{ ok = true; }`, `{ ok = false; invalidSlice = <value>; }`, or
+  # `{ ok = false; boundSlice = "<unit>"; }`.
+  boundNetworkSlice = value: let
+    # NixOS writes a `Slice=` line for each list element and none for an empty
+    # list, so `[]` keeps systemd's default and `[ name ]` is `name`
+    slice = if value == [] then null
+      else if isList value && length value == 1 && isString (head value) then head value
+      else value;
+    isValidSlice = isString slice
+      && stringLength slice <= 255
+      && builtins.match "[A-Za-z0-9:_.-]+\\.slice" slice != null
+      && (slice == "-.slice" || (
+        let parts = splitString "-" (removeSuffix ".slice" slice);
+        in parts != [] && !elem "" parts
+      ));
+    effectiveSlice = if slice == null then "system.slice" else slice;
+    candidates =
+      if effectiveSlice == "-.slice" then [ "-.slice" ]
+      else let
+        parts = splitString "-" (removeSuffix ".slice" effectiveSlice);
+        n = length parts;
+        # For a-b-c.slice: a-b-c.slice, a-b-.slice (drop-in), a-b.slice, a-.slice (drop-in), a.slice, -.slice
+        chain = concatLists (genList (i: let
+          prefix = concatStringsSep "-" (take (n - i) parts);
+        in [ "${prefix}.slice" ]
+          ++ optional (n - i > 1) "${concatStringsSep "-" (take (n - i - 1) parts)}-.slice") n);
+      in chain ++ [ "-.slice" ];
+    slicesByName = foldl' (acc: def:
+      let sc = def.sliceConfig or {}; in
+      foldl' (acc': unitName:
+        acc' // { ${unitName} = (acc'.${unitName} or []) ++ [ sc ]; }
+      ) acc ([ def.name ] ++ (def.aliases or []))
+    ) {} (attrValues config.systemd.slices);
+    sliceConfigBinds = sc: let values = toList sc.BindNetworkInterface; in
+      sc ? BindNetworkInterface && !(length values == 1 && head values == "");
+    sliceBinds = unitName: any sliceConfigBinds (slicesByName.${unitName} or []);
+    bound = findFirst sliceBinds null candidates;
+  in
+    if slice != null && !isValidSlice then {
+      ok = false;
+      invalidSlice = value;
+    } else if bound != null then {
+      ok = false;
+      boundSlice = bound;
+    } else {
+      ok = true;
+    };
+
   # The settings of a daemon's unit that apply to its own listening sockets.
   # systemd creates a socket unit's listener in that unit's cgroup, so a socket
   # unit that holds the daemon's port takes them over. It takes only the IP
   # filters of the BPF programs, because other hooks and `SocketBindDeny` would
   # restrict the socket's own bind. It takes `NFTSet` as it is, because systemd
   # adds a socket unit to a set only for the cgroup source.
-  listenerSettings = serviceConfig:
-    filterAttrs (key: _: elem key [
-      "Slice" "IPAddressAllow" "IPAddressDeny" "IPIngressFilterPath" "IPEgressFilterPath"
-      "RestrictNetworkInterfaces" "NFTSet"
-    ]) serviceConfig
-    // optionalAttrs (serviceConfig ? BPFProgram) {
-      # `listenerSettingsArePlain` refuses a program that isn't a string
-      BPFProgram = filter (program: isString program && (hasPrefix "ingress:" program || hasPrefix "egress:" program))
-        (toList serviceConfig.BPFProgram);
-    };
+  listenerSettings = serviceConfig: let
+    # `listenerSettingsArePlain` refuses a program that isn't a string
+    bpfPrograms = filter (program: isString program && (hasPrefix "ingress:" program || hasPrefix "egress:" program))
+      (toList (serviceConfig.BPFProgram or []));
+  in filterAttrs (key: _: elem key [
+    "Slice" "IPAddressAllow" "IPAddressDeny" "IPIngressFilterPath" "IPEgressFilterPath"
+    "RestrictNetworkInterfaces" "NFTSet"
+  ]) serviceConfig
+  // optionalAttrs (bpfPrograms != []) {
+    BPFProgram = bpfPrograms;
+  };
   # A short hash of a listening address and its settings, for the name of a
   # socket unit that holds a daemon's port. `toString` keeps a path literal
   # out of the store.

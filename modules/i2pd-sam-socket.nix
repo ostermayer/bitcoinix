@@ -10,7 +10,8 @@
 #
 # The build fails when `PrivateNetwork`, `NetworkNamespacePath`,
 # `BindNetworkInterface` or `BindToDevice` may give i2pd.service or the socket
-# unit a network of its own. The socket would open the port in the host
+# unit a network of its own, or when `BindNetworkInterface` is set on the
+# socket's slice or a parent slice. The socket would open the port in the host
 # namespace, and systemd doesn't order a socket unit after the namespace that
 # it joins. Run i2pd with SAM in the host namespace, or disable SAM.
 { config, lib, pkgs, ... }:
@@ -38,6 +39,7 @@ let
   # So the name changes with the address and with the settings that systemd
   # applies to the socket when it opens it.
   socket = "i2pd-sam-${nbLib.listenerHash listenAddress listenerSettings}";
+  sliceCheck = nbLib.boundNetworkSlice (config.systemd.sockets.${socket}.socketConfig.Slice or null);
   patch = "sam-socket-activation.patch";
   nbLib = config.nix-bitcoin.lib;
   # i2pd's slice and network filters applied to its own listener
@@ -71,6 +73,29 @@ in {
         plain value of each: write `lib.mkForce false` for `PrivateNetwork`,
         or "" for the others. To run i2pd in a network of its own, set
         `services.i2pd.settings.sam.enabled = false;`.
+      '';
+    } {
+      assertion = !(sliceCheck ? invalidSlice);
+      message = ''
+        bitcoinix checks the slice of ${socket}.socket for
+        `BindNetworkInterface`, but its `Slice` value
+        ${builtins.toJSON (sliceCheck.invalidSlice or null)}
+        is not a plain, well-formed slice name. Set one plain slice name
+        (like `nb-i2p.slice` or `-.slice`), or omit `Slice` to use
+        `system.slice`.
+      '';
+    } {
+      assertion = !(sliceCheck ? boundSlice);
+      message = ''
+        bitcoinix holds i2pd's SAM port with ${socket}.socket in the host
+        network namespace, and `BindNetworkInterface` on
+        ${toString (sliceCheck.boundSlice or "")} binds the held socket to one
+        interface, which breaks reaching the port on the other interfaces
+        (loopback included). bitcoinix reads only a missing setting or one plain
+        `""` as unset, and refuses other spellings such as `[ "eth0" "" ]`. Move
+        `systemd.services.i2pd` to another slice, set
+        `BindNetworkInterface = ""` on ${toString (sliceCheck.boundSlice or "")},
+        or set `services.i2pd.settings.sam.enabled = false;`.
       '';
     } {
       assertion = nbLib.listenerSettingsArePlain config.systemd.services.i2pd.serviceConfig;

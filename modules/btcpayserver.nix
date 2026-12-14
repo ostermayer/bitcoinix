@@ -306,7 +306,12 @@ in {
       bindsTo = config.nix-bitcoin.torSocksUnits;
       after = requires ++ units ++ [ "nix-bitcoin-secrets.target" ] ++ bindsTo;
       serviceConfig = btcpayserverServiceConfig // {
-        ExecStart = btcpayserverCmd cfg.btcpayserver.address;
+        # A list, which NixOS writes as one `ExecStart=` line. Reading this
+        # unit's other settings, as the proxy socket does when it copies the
+        # slice and network filters, then doesn't build the config file. Its
+        # `socksendpoint` throws when Tor doesn't listen on its SOCKS address,
+        # and the 0.2.2 versioning notice must report that first.
+        ExecStart = [ (btcpayserverCmd cfg.btcpayserver.address) ];
         # Also restart after the program has exited successfully.
         # This is required to support restarting from the web interface after
         # interactive plugin installation.

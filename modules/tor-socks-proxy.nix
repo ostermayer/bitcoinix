@@ -10,7 +10,8 @@
 #
 # The build fails when `PrivateNetwork`, `NetworkNamespacePath`,
 # `BindNetworkInterface` or `BindToDevice` may give tor.service or the socket
-# unit a network of its own. The socket would open the port in the host
+# unit a network of its own, or when `BindNetworkInterface` is set on the
+# socket's slice or a parent slice. The socket would open the port in the host
 # namespace, and systemd doesn't order a socket unit after the namespace that
 # it joins. Set `unix = null` instead, and Tor binds the port in its namespace
 # itself.
@@ -46,6 +47,7 @@ let
   # applies to the socket when it opens it.
   proxy = "tor-socks-proxy";
   socket = "${proxy}-${nbLib.listenerHash listenAddress listenerSettings}";
+  sliceCheck = nbLib.boundNetworkSlice (config.systemd.sockets.${socket}.socketConfig.Slice or null);
 
   # Tor's slice and network filters applied to its own listener
   listenerSettings = nbLib.listenerSettings config.systemd.services.tor.serviceConfig;
@@ -127,6 +129,29 @@ in {
           or "" for the others. To run Tor in a network of its own, set
           `services.tor.client.socksListenAddress.unix = null;`, so that Tor
           binds the port there itself.
+        '';
+      } {
+        assertion = !(sliceCheck ? invalidSlice);
+        message = ''
+          bitcoinix checks the slice of ${socket}.socket for
+          `BindNetworkInterface`, but its `Slice` value
+          ${builtins.toJSON (sliceCheck.invalidSlice or null)}
+          is not a plain, well-formed slice name. Set one plain slice name
+          (like `nb-tor.slice` or `-.slice`), or omit `Slice` to use
+          `system.slice`.
+        '';
+      } {
+        assertion = !(sliceCheck ? boundSlice);
+        message = ''
+          bitcoinix holds Tor's SOCKS port with ${socket}.socket in the host
+          network namespace, and `BindNetworkInterface` on
+          ${toString (sliceCheck.boundSlice or "")} binds the held socket to one
+          interface, which breaks reaching the port on the other interfaces
+          (loopback included). bitcoinix reads only a missing setting or one
+          plain `""` as unset, and refuses other spellings such as `[ "eth0" "" ]`. Move
+          `systemd.services.tor` to another slice, set
+          `BindNetworkInterface = ""` on ${toString (sliceCheck.boundSlice or "")},
+          or set `services.tor.client.socksListenAddress.unix = null;`.
         '';
       } {
         assertion = nbLib.listenerSettingsArePlain config.systemd.services.tor.serviceConfig;

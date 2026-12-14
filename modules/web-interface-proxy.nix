@@ -20,18 +20,73 @@ let
   # systemd skips addresses it can't parse. A path or @name creates a Unix
   # socket instead. Either would leave the HTTP port unreserved.
   listenAddress = nbLib.bindAddressWithPort cfg.address cfg.port;
+  # The dashboard's slice and network filters applied to its own listener.
+  listenerSettings = nbLib.listenerSettings config.systemd.services.${name}.serviceConfig;
   # A switch replaces a removed socket unit, but doesn't restart a changed one.
+  # So the name changes with the address and with the settings that systemd
+  # applies to the socket when it opens it.
   proxy = "${name}-proxy";
-  socket = "${proxy}-${substring 0 8 (builtins.hashString "sha256" listenAddress)}";
-  # Apply the dashboard's IP filters to the socket that systemd passes in.
-  ipFilters = filterAttrs (key: _: elem key [ "IPAddressAllow" "IPAddressDeny" ])
-    config.systemd.services.${name}.serviceConfig;
+  socket = "${proxy}-${nbLib.listenerHash listenAddress listenerSettings}";
+  sliceCheck = nbLib.boundNetworkSlice (config.systemd.sockets.${socket}.socketConfig.Slice or null);
 in {
   config = mkIf (cfg.enable && !config.nix-bitcoin.netns-isolation.enable) {
+    assertions = [{
+      assertion = !any nbLib.ownNetwork [
+        config.systemd.services.${name}.serviceConfig
+        config.systemd.sockets.${socket}.socketConfig
+      ];
+      message = ''
+        bitcoinix holds ${name}'s port with a socket in the host network
+        namespace. So `PrivateNetwork` and `NetworkNamespacePath` must not give
+        `systemd.services.${name}` or ${socket}.socket a network namespace of
+        their own, and `BindNetworkInterface` and `BindToDevice` must not bind
+        their sockets to one interface, which breaks reaching the port on the
+        other interfaces (loopback included). bitcoinix reads only one plain
+        value of each: write `lib.mkForce false` for `PrivateNetwork`, or ""
+        for the others. To run ${name} in a network namespace of its own,
+        enable `nix-bitcoin.netns-isolation`.
+      '';
+    } {
+      assertion = !(sliceCheck ? invalidSlice);
+      message = ''
+        bitcoinix checks the slice of ${socket}.socket for
+        `BindNetworkInterface`, but its `Slice` value
+        ${builtins.toJSON (sliceCheck.invalidSlice or null)}
+        is not a plain, well-formed slice name. Set one plain slice name
+        (like `nb-dash.slice` or `-.slice`), or omit `Slice` to use
+        `system.slice`.
+      '';
+    } {
+      assertion = !(sliceCheck ? boundSlice);
+      message = ''
+        bitcoinix holds ${name}'s port with ${socket}.socket in the host network
+        namespace, and `BindNetworkInterface` on
+        ${toString (sliceCheck.boundSlice or "")} binds the held socket to one
+        interface, which breaks reaching the port on the other interfaces
+        (loopback included). bitcoinix reads only a missing setting or one plain
+        `""` as unset, and refuses other spellings such as `[ "eth0" "" ]`. Move
+        `systemd.services.${name}` to another slice, set
+        `BindNetworkInterface = ""` on ${toString (sliceCheck.boundSlice or "")},
+        or enable `nix-bitcoin.netns-isolation`.
+      '';
+    } {
+      assertion = nbLib.listenerSettingsArePlain config.systemd.services.${name}.serviceConfig;
+      message = ''
+        bitcoinix copies the `Slice` and network filters of
+        `systemd.services.${name}` line by line to the socket unit that holds
+        its port, so it refuses spellings that it can't copy unchanged. They
+        must not use % specifiers, which systemd would resolve for the socket
+        unit rather than the service, backslashes or line breaks. Each
+        `BPFProgram` must be a plain `type:path`, like
+        `ingress:/sys/fs/bpf/filter`.
+      '';
+    }];
+
     systemd.sockets.${socket} = {
       wantedBy = [ "sockets.target" ];
+      after = nbLib.listenerUnitAfter listenerSettings;
       listenStreams = [ listenAddress ];
-      socketConfig = ipFilters // {
+      socketConfig = listenerSettings // {
         Service = "${proxy}.service";
         # Listen before the chosen address exists, e.g. a WireGuard address.
         FreeBind = true;
